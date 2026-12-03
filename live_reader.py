@@ -31,7 +31,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 # --------------------------------------------------------------------------
 # Configuration
@@ -222,6 +222,13 @@ html:not(.lr-wrap) .lr-chunked{width:var(--lr-code-width,auto)}
 .toc-list a:hover{background:#21262d;text-decoration:none}
 .toc-list a.on{background:#1f6feb33;color:#58a6ff}
 
+.copy-toast{position:fixed;left:50%;bottom:18px;z-index:20;transform:translate(-50%,8px);
+ padding:7px 14px;border-radius:8px;background:#238636;color:#fff;font-size:.85em;
+ box-shadow:0 4px 14px rgba(0,0,0,.45);opacity:0;pointer-events:none;user-select:none;
+ transition:opacity .15s,transform .15s}
+.copy-toast.show{opacity:1;transform:translate(-50%,0)}
+.copy-toast.warn{background:#9e6a03}
+
 @media(max-width:600px){
  main{padding:12px 12px 96px}
  body>header{padding:8px 12px}
@@ -257,6 +264,45 @@ PAGE_JS = r"""
   function read(key) { try { return sessionStorage.getItem(key); } catch (e) { return null; } }
   function write(key, value) { try { sessionStorage.setItem(key, value); } catch (e) {} }
   function forget(key) { try { sessionStorage.removeItem(key); } catch (e) {} }
+
+  // Selecting text with the mouse copies it as soon as the button is released,
+  // like selecting text in a terminal. The selection stays on the page.
+  var toast = document.createElement("div");
+  toast.className = "copy-toast";
+  toast.setAttribute("role", "status");
+  toast.setAttribute("aria-live", "polite");
+  document.body.appendChild(toast);
+  var toastTimer = null;
+  function showToast(message, warn) {
+    toast.textContent = message;
+    toast.classList.toggle("warn", !!warn);
+    toast.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { toast.classList.remove("show"); }, 1400);
+  }
+  function copySelection() {
+    try { return document.execCommand("copy"); } catch (e) { return false; }
+  }
+  function copyAfterSelection(e) {
+    if (e.button !== 0) return;
+    var selection = window.getSelection();
+    if (!selection || selection.isCollapsed || !selection.rangeCount) return;
+    var text = selection.toString();
+    if (!text || !text.trim()) return;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () {
+        showToast("Copied");
+      }, function () {
+        if (copySelection()) showToast("Copied");
+        else showToast("Press Ctrl+C to copy", true);
+      });
+    } else if (copySelection()) {
+      showToast("Copied");
+    } else {
+      showToast("Press Ctrl+C to copy", true);
+    }
+  }
+  document.addEventListener("mouseup", copyAfterSelection);
 
   // Live reload. The scroll position is kept across the reload.
   var version = null;

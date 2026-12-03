@@ -7,6 +7,7 @@ Python standard library only. No install step, no build step, no background serv
 ## Features
 
 - **Made for reading.** Markdown is rendered with a GitHub Dark look. JSON is pretty-printed. Source code is syntax highlighted. Minified JavaScript is formatted automatically.
+- **Copy on select.** Select text with the mouse and release; it is copied straight away, like in a terminal. A small **Copied** notice confirms it, and the selection stays in place.
 - **Works with real-world JavaScript.** Minified files, bundles, ES modules, JSX, obfuscated code and `.map` source maps are all handled. Formatting and highlighting run in a background worker, so the page stays responsive on large files.
 - **Settings panel.** Zoom, word wrap, the Markdown contents box and the Preview/Raw switch are grouped behind one floating button, so the page stays clean.
 - **Contents box for Markdown.** Open it from the settings panel or with `t`. Pick a heading to jump straight to that section.
@@ -68,6 +69,8 @@ Open the address in your browser and click a file to read it.
 | `p` / `r` | Switch to Preview / Raw |
 
 Zoom, word wrap and the file list sort order are remembered per tab. Word wrap is on by default.
+
+Selecting text with the mouse copies it as soon as you release the button. A small **Copied** notice appears, and the selection is left untouched so you can still press `Ctrl`+`C` if you prefer.
 
 ### File list
 
