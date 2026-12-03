@@ -28,11 +28,10 @@ import sys
 import tempfile
 import threading
 import time
-from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 
 # --------------------------------------------------------------------------
 # Configuration
@@ -50,17 +49,11 @@ HIGHLIGHT_LIMIT = 3 * 1024 * 1024   # larger text is not highlighted unless you 
 INJECT_LIMIT = 20 * 1024 * 1024     # larger HTML files are served without the reload script
 SAVE_LIMIT = 20 * 1024 * 1024       # largest Markdown file the editor will write back
 
-# Folder sizes in the directory listing (computed on demand, never in the background).
-FOLDER_SIZE_LIMIT = 250_000         # stop counting after this many entries in one folder
-FOLDER_SIZE_SECONDS = 8             # ...or after this long, and show "≥ size"
-SIZE_CACHE_SECONDS = 30
-
 SNIFF_BYTES = 8192
 CHUNK_SIZE = 64 * 1024
 DEBOUNCE_SECONDS = 0.15
 HEARTBEAT_SECONDS = 15
 EVENTS_PATH = "/__events"
-SIZE_PATH = "/__size"
 TREE_PATH = "/__tree"
 SAVE_PATH = "/__save"
 IGNORED_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".cache"}
@@ -99,18 +92,22 @@ FILENAME_LANGUAGES = {"makefile": "makefile", "dockerfile": "dockerfile"}
 # --------------------------------------------------------------------------
 
 CSS = r"""
-:root{color-scheme:dark}
+:root{color-scheme:dark;--explorer-width:250px}
 [hidden]{display:none!important}
 *{box-sizing:border-box}
 body{margin:0;background:#0d1117;color:#e6edf3;font:14px/1.5 -apple-system,"Segoe UI",Ubuntu,Roboto,sans-serif;
  -webkit-text-size-adjust:100%;transition:padding-left .15s ease}
-body.lr-explorer-open{padding-left:250px}
+body.lr-explorer-open{padding-left:var(--explorer-width,250px)}
+@media(min-width:701px){
+ html.lr-explorer-pending body{padding-left:var(--explorer-width,250px)}
+ html.lr-explorer-pending body>header{padding-left:16px}
+}
 a{color:#58a6ff;text-decoration:none}
 a:hover{text-decoration:underline}
 button{font:inherit;color:inherit;cursor:pointer}
 
 body>header{display:flex;flex-wrap:wrap;gap:8px 16px;justify-content:space-between;align-items:center;
- padding:10px 16px 10px 60px;background:#161b22;border-bottom:1px solid #30363d}
+ padding:10px 16px 10px 64px;background:#161b22;border-bottom:1px solid #30363d}
 body.lr-explorer-open>header{padding-left:16px}
 .crumbs{font-weight:600;overflow-wrap:anywhere}
 .sep{color:#6e7681;margin:0 6px}
@@ -122,71 +119,77 @@ body.lr-explorer-open>header{padding-left:16px}
 
 /* File explorer. It pushes the page instead of covering it, and loads folders lazily. */
 .explorer{position:fixed;top:0;bottom:0;left:0;z-index:8;display:flex;flex-direction:column;
- width:250px;background:#161b22;border-right:1px solid #30363d;box-shadow:2px 0 12px rgba(0,0,0,.25)}
+ width:var(--explorer-width,250px);background:#161b22;border-right:1px solid #30363d;
+ box-shadow:2px 0 12px rgba(0,0,0,.25);transition:width .15s ease}
+.explorer-scrim{display:none}
 .explorer-head{display:flex;justify-content:space-between;align-items:center;gap:8px;
  min-height:49px;padding:7px 8px 7px 14px;border-bottom:1px solid #30363d}
+.explorer-title{display:flex;align-items:center;gap:8px;min-width:0}
+.explorer-title svg{flex:none;color:#c9a26d}
 .explorer-head strong{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:.9em}
 .explorer-head button{width:34px;height:34px;flex:none;font-size:22px;line-height:1;color:#8b949e;
  background:none;border:0;border-radius:6px}
 .explorer-head button:hover{background:#21262d;color:#e6edf3}
+.explorer-toggle:focus-visible,.explorer-head button:focus-visible{outline:2px solid #388bfd;
+ outline-offset:1px}
 .explorer-toggle{position:fixed;left:12px;top:10px;z-index:9;display:flex;align-items:center;
  justify-content:center;width:38px;height:38px;border:1px solid #30363d;border-radius:8px;
  background:#161b22;color:#c9d1d9;box-shadow:0 2px 8px rgba(0,0,0,.35)}
 .explorer-toggle:hover{background:#21262d;color:#fff}
 body.lr-explorer-open .explorer-toggle{display:none}
-.tree{flex:1;overflow:auto;padding:6px 0 60px;font-size:13px;line-height:1.4}
-.tree-row{display:flex;align-items:center;min-height:27px;padding-right:8px;white-space:nowrap}
-.tree-row:hover{background:#21262d}
+.tree{flex:1;overflow:auto;padding:6px 0 60px;font-size:13px;line-height:1.4;
+ scrollbar-width:thin;scrollbar-color:#484f58 transparent;overscroll-behavior:contain}
+.tree::-webkit-scrollbar{width:10px}
+.tree::-webkit-scrollbar-thumb{background:#30363d;border:2px solid #161b22;border-radius:6px}
+.tree::-webkit-scrollbar-thumb:hover{background:#484f58}
+.tree-row{display:flex;align-items:center;min-height:27px;padding:0 8px;
+ white-space:nowrap;border-radius:4px}
+.tree-row:hover,.tree-row:focus-within{background:#21262d}
 .tree-row.current{background:#1f6feb33;box-shadow:inset 2px 0 0 #1f6feb}
 .tree-row.current .tree-name,.tree-row.current .tree-dir{color:#58a6ff}
+.tree-children{margin-left:14px}
 .tree-chevron{flex:0 0 20px;height:27px;display:flex;align-items:center;justify-content:center;
  padding:0;border:0;background:none;color:#8b949e;font-size:10px}
 .tree-chevron::before{content:"\25B8";transition:transform .12s}
 .tree-row.open>.tree-chevron::before{transform:rotate(90deg)}
 .tree-spacer{flex:0 0 20px}
+.tree-icon{flex:0 0 17px;width:17px;height:17px;display:flex;align-items:center;
+ justify-content:center;margin-right:6px;color:#6e7681}
+.tree-icon.folder{color:#c9a26d}
+.tree-row.current .tree-icon{color:#58a6ff}
 .tree-name,.tree-dir{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
  padding:0;border:0;background:none;color:#c9d1d9;font:inherit;text-align:left;text-decoration:none}
 .tree-name:hover{color:#e6edf3;text-decoration:none}
 .tree-dir:hover{color:#e6edf3}
 .tree-row.dir .tree-dir{font-weight:500}
-.tree-empty,.tree-error{padding:8px 14px;color:#8b949e;font-size:12px}
+.tree-name:focus-visible,.tree-dir:focus-visible,.tree-chevron:focus-visible{outline:1px solid #388bfd;
+ outline-offset:-1px;border-radius:3px}
+.tree-empty,.tree-error{padding:8px 14px;color:#8b949e;font-size:12px;white-space:normal}
 .tree-error{color:#f85149}
+.tree-retry{margin-left:6px;padding:0;border:0;background:none;color:#58a6ff;font:inherit;
+ text-decoration:underline}
+.explorer-resize{position:absolute;top:0;right:-8px;bottom:0;width:8px;z-index:2;cursor:col-resize;
+ touch-action:none;outline:none}
+.explorer-resize::after{content:"";position:absolute;top:0;bottom:0;left:0;width:2px;
+ background:transparent;transition:background .12s}
+.explorer-resize:hover::after,.explorer-resize:focus-visible::after,
+ body.lr-resizing .explorer-resize::after{background:#388bfd}
+body.lr-resizing,body.lr-resizing *{cursor:col-resize!important;user-select:none!important}
+body.lr-resizing,body.lr-resizing .explorer{transition:none}
 
-main{max-width:1100px;margin:0 auto;padding:16px 16px 96px;font-size:calc(16px*var(--zoom,1));
- container-type:inline-size}
+main{max-width:1100px;margin:0 auto;padding:16px 16px 96px;font-size:calc(16px*var(--zoom,1))}
 
-/* Directory listing: a grid, so header and rows always share the same columns. */
-.listing{border:1px solid #30363d;border-radius:8px;overflow:hidden;font-size:.94em}
-.lhead,.row{display:grid;grid-template-columns:minmax(0,1fr) 11ch 17ch;column-gap:1.5em;
- align-items:center;padding:.5em .9em}
-.lhead{background:#161b22;border-bottom:1px solid #30363d;color:#8b949e}
-.lhead button{display:inline-flex;align-items:center;gap:0;padding:.25em 0;background:none;border:0;
- color:inherit;font:inherit;font-size:.8em;text-transform:uppercase;letter-spacing:.03em}
-.lhead button:hover,.lhead [aria-sort="ascending"] button,.lhead [aria-sort="descending"] button{color:#e6edf3}
-.arrow{display:inline-block;width:0;overflow:hidden;font-size:.8em}
-.lhead [aria-sort="ascending"] .arrow,.lhead [aria-sort="descending"] .arrow{width:1em;margin-left:.4em}
-[aria-sort="ascending"] .arrow::after{content:"\25B2"}
-[aria-sort="descending"] .arrow::after{content:"\25BC"}
-.row{border-bottom:1px solid #21262d}
-.row:last-child{border-bottom:0}
-.row:hover{background:#161b22}
-.row .name{min-width:0;overflow-wrap:anywhere}
-.row[data-dir="1"] .name{font-weight:600}
-.row[data-dir="1"] .name::after{content:"/"}
-.row.up .name::after{content:none}
-.row .size,.row .date{color:#8b949e;white-space:nowrap;font-variant-numeric:tabular-nums;text-align:left}
-.empty{color:#8b949e;text-align:center;padding:2em}
-@container (max-width:36em){
- .lhead,.row{grid-template-columns:minmax(0,1fr) 17ch;grid-template-areas:"name name" "size date";
-  column-gap:1em;row-gap:.15em}
- .lhead .c-name{grid-area:name}
- .lhead .c-size{grid-area:size}
- .lhead .c-date{grid-area:date}
- .row.up{grid-template-areas:"name name"}
- .row .name{grid-area:name}
- .row .size{grid-area:size;font-size:.85em}
- .row .date{grid-area:date;font-size:.85em}
-}
+/* Directory landing page: the explorer is the navigation. */
+.home{display:flex;align-items:center;justify-content:center;min-height:calc(100vh - 130px);
+ padding:48px 16px 96px}
+.home-card{max-width:440px;text-align:center;color:#8b949e}
+.home-icon{color:#484f58;margin-bottom:18px}
+.home-card h1{margin:0 0 6px;color:#e6edf3;font-size:1.35em;font-weight:600;overflow-wrap:anywhere}
+.home-card p{margin:0;line-height:1.6}
+.home-open{margin-top:20px;padding:7px 16px;font-size:.9em}
+.home-card .home-hint{margin:18px 0 0;font-size:.8em;color:#6e7681}
+body.lr-explorer-open .home-open{display:none}
+body:not(.lr-explorer-open) .home-hint{display:none}
 
 .notice{padding:1.5em;background:#161b22;border:1px solid #30363d;border-radius:6px;color:#8b949e}
 .notice h1{margin:0 0 .4em;color:#e6edf3;font-size:1.3em}
@@ -211,6 +214,7 @@ html:not(.lr-wrap) .lr-chunked{width:var(--lr-code-width,auto)}
 .toolbtn{padding:3px 10px;border:1px solid #30363d;border-radius:6px;background:#21262d;
  color:#c9d1d9;font-size:.85em;line-height:1.5}
 .toolbtn:hover{background:#30363d;color:#fff;text-decoration:none}
+.toolbtn:focus-visible{outline:2px solid #388bfd;outline-offset:1px}
 .toolbtn.primary{background:#238636;border-color:#2ea043;color:#fff}
 .toolbtn.primary:hover{background:#2ea043}
 .toolbtn:disabled{opacity:.6;cursor:default}
@@ -283,12 +287,14 @@ body.lr-top .settings-panel,body.lr-top .toc{bottom:132px}
 .copy-toast.warn{background:#9e6a03}
 
 @media(max-width:700px){
- body.lr-explorer-open{padding-left:0}
- .explorer{width:min(300px,86vw);box-shadow:0 0 30px rgba(0,0,0,.6)}
+ body.lr-explorer-open{padding-left:0;overflow:hidden}
+ body.lr-explorer-open .explorer-scrim{display:block;position:fixed;inset:0;z-index:7;
+  background:rgba(1,4,9,.55)}
+ .explorer{width:min(var(--explorer-width,250px),86vw);box-shadow:0 0 30px rgba(0,0,0,.6)}
 }
 @media(max-width:600px){
  main{padding:12px 12px 96px}
- body>header{padding:8px 12px 8px 56px}
+ body>header{padding:8px 12px 8px 60px}
  body.lr-explorer-open>header{padding-left:12px}
  .dock{right:12px;bottom:12px}
  .settings-panel{right:12px;bottom:76px;width:calc(100vw - 24px)}
@@ -297,12 +303,19 @@ body.lr-top .settings-panel,body.lr-top .toc{bottom:132px}
 }
 """
 
-# Runs in <head> so the saved zoom and word-wrap state apply before the first paint.
+# Runs in <head> so the saved zoom, word-wrap, explorer width and open state
+# apply before the first paint.
 PAGE_INIT_JS = (
     'try{var r=document.documentElement,z=parseFloat(sessionStorage.getItem("zoom"));'
     'if(z>0)r.style.setProperty("--zoom",z);'
-    'if(sessionStorage.getItem("wrap")!=="0")r.classList.add("lr-wrap")}'
-    'catch(e){r.classList.add("lr-wrap")}'
+    'if(sessionStorage.getItem("wrap")!=="0")r.classList.add("lr-wrap");'
+    'var w=parseFloat(sessionStorage.getItem("lr-explorer-width"));'
+    'if(w>0){var m=innerWidth>700?Math.min(700,innerWidth-300):Math.floor(innerWidth*.86);'
+    'm=Math.max(180,m);w=Math.max(Math.min(180,m),Math.min(w,m));'
+    'r.style.setProperty("--explorer-width",w+"px")}'
+    'var s=sessionStorage.getItem("lr-explorer");'
+    'if(s==="1"||(s===null&&innerWidth>700))r.classList.add("lr-explorer-pending")'
+    '}catch(e){r.classList.add("lr-wrap")}'
 )
 
 # Added to the user's own HTML pages (kept minimal, touches no storage).
@@ -499,13 +512,22 @@ PAGE_JS = r"""
   }
 
   // File explorer. Only folders that are opened are fetched, so a large tree
-  // costs nothing until you navigate it.
+  // costs nothing until you navigate it. The edge can be dragged to resize.
   var explorer = document.getElementById("lr-explorer");
   var explorerTree = document.getElementById("lr-tree");
   var explorerTitle = document.getElementById("lr-explorer-title");
   var explorerToggle = document.getElementById("lr-explorer-toggle");
   var explorerClose = document.getElementById("lr-explorer-close");
+  var explorerResize = document.getElementById("lr-explorer-resize");
+  var explorerScrim = document.getElementById("lr-explorer-scrim");
+  var homeOpen = document.getElementById("lr-home-open");
   if (explorer && explorerTree && explorerToggle) {
+    var MIN_WIDTH = 180;
+    var DEFAULT_WIDTH = 250;
+    var MAX_WIDTH = 700;
+    var preferredWidth = parseFloat(read("lr-explorer-width"));
+    if (!(preferredWidth > 0)) preferredWidth = DEFAULT_WIDTH;
+    var appliedWidth = preferredWidth;
     var expandedFolders = {};
     try {
       (JSON.parse(read("lr-explorer-open") || "[]") || []).forEach(function (path) {
@@ -513,6 +535,7 @@ PAGE_JS = r"""
       });
     } catch (e) {}
     var explorerLoaded = false;
+    var explorerLoading = false;
     var currentPath = location.pathname;
     try { currentPath = decodeURIComponent(currentPath); } catch (e) {}
 
@@ -532,28 +555,63 @@ PAGE_JS = r"""
     });
     saveExplorerState();
 
+    function maxExplorerWidth() {
+      if (window.innerWidth <= 700) return Math.max(120, Math.floor(window.innerWidth * 0.86));
+      return Math.max(MIN_WIDTH, Math.min(MAX_WIDTH, window.innerWidth - 300));
+    }
+    function minExplorerWidth() {
+      return Math.min(MIN_WIDTH, maxExplorerWidth());
+    }
+    function setWidth(value, remember) {
+      var low = minExplorerWidth(), high = maxExplorerWidth();
+      var width = Math.max(low, Math.min(Math.round(value), high));
+      appliedWidth = width;
+      root.style.setProperty("--explorer-width", width + "px");
+      if (explorerResize) {
+        explorerResize.setAttribute("aria-valuemin", String(low));
+        explorerResize.setAttribute("aria-valuemax", String(high));
+        explorerResize.setAttribute("aria-valuenow", String(width));
+        explorerResize.setAttribute("aria-valuetext", width + " pixels");
+      }
+      if (remember) {
+        preferredWidth = width;
+        write("lr-explorer-width", String(width));
+      }
+      return width;
+    }
+
     function setExplorer(open, remember) {
       explorer.hidden = !open;
       document.body.classList.toggle("lr-explorer-open", open);
       explorerToggle.setAttribute("aria-expanded", open ? "true" : "false");
       if (remember) write("lr-explorer", open ? "1" : "0");
-      if (open && !explorerLoaded) {
-        explorerLoaded = true;
-        loadExplorer(explorerTree, "/", 0);
-      }
+      if (open) loadRoot();
       if (open) {
         var current = explorerTree.querySelector(".tree-row.current");
         if (current) setTimeout(function () { current.scrollIntoView({ block: "nearest" }); }, 0);
       }
+      document.documentElement.classList.remove("lr-explorer-pending");
     }
     function closeExplorer() {
       setExplorer(false, true);
       explorerToggle.focus();
     }
 
-    function loadExplorer(container, path, depth) {
+    // The root is loaded once; a failed request can be retried.
+    function loadRoot() {
+      if (explorerLoaded || explorerLoading) return;
+      explorerLoading = true;
+      loadExplorer(explorerTree, "/", 0, function (ok) {
+        explorerLoading = false;
+        explorerLoaded = ok;
+      });
+    }
+
+    function loadExplorer(container, path, depth, done) {
+      container.textContent = "";
       var status = document.createElement("div");
       status.className = "tree-empty";
+      status.setAttribute("role", "status");
       status.textContent = "Loading\u2026";
       container.appendChild(status);
       fetch("/__tree?path=" + encodeURIComponent(path))
@@ -565,10 +623,20 @@ PAGE_JS = r"""
           status.remove();
           if (path === "/" && data.name && explorerTitle) explorerTitle.textContent = data.name;
           showEntries(container, data.entries || [], depth);
+          if (done) done(true);
         })
         .catch(function () {
           status.className = "tree-error";
-          status.textContent = "Could not load this folder.";
+          status.textContent = "Could not load this folder. ";
+          var retry = document.createElement("button");
+          retry.type = "button";
+          retry.className = "tree-retry";
+          retry.textContent = "Retry";
+          retry.addEventListener("click", function () {
+            loadExplorer(container, path, depth, done);
+          });
+          status.appendChild(retry);
+          if (done) done(false);
         });
     }
 
@@ -576,7 +644,7 @@ PAGE_JS = r"""
       if (!entries.length) {
         var empty = document.createElement("div");
         empty.className = "tree-empty";
-        empty.textContent = "No files";
+        empty.textContent = "Empty folder";
         container.appendChild(empty);
         return;
       }
@@ -585,16 +653,34 @@ PAGE_JS = r"""
       });
     }
 
+    var FILE_ICON = (
+      '<svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" ' +
+      'stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">' +
+      '<path d="M4 1.5h5l3 3v10H4z"/><path d="M9 1.5v3h3"/></svg>'
+    );
+    var FOLDER_ICON = (
+      '<svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" ' +
+      'stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">' +
+      '<path d="M1.5 3.5h4L7 5.5h7.5v7h-13z"/></svg>'
+    );
+    function makeIcon(folder) {
+      var icon = document.createElement("span");
+      icon.className = "tree-icon " + (folder ? "folder" : "file");
+      icon.setAttribute("aria-hidden", "true");
+      icon.innerHTML = folder ? FOLDER_ICON : FILE_ICON;
+      return icon;
+    }
+
     function makeTreeEntry(entry, depth) {
       var key = decoded(entry.href);
       var row = document.createElement("div");
       row.className = "tree-row" + (entry.dir ? " dir" : "");
       row.setAttribute("role", "treeitem");
-      row.style.paddingLeft = (6 + depth * 14) + "px";
+      row.setAttribute("aria-level", String(depth + 1));
       row.dataset.path = entry.href;
-      row._depth = depth;
       if (key === currentPath) {
         row.classList.add("current");
+        row.setAttribute("aria-current", "page");
         setTimeout(function () { row.scrollIntoView({ block: "nearest" }); }, 0);
       }
       var fragment = document.createDocumentFragment();
@@ -616,6 +702,7 @@ PAGE_JS = r"""
         name.textContent = entry.name;
         name.title = entry.name;
         row.appendChild(chevron);
+        row.appendChild(makeIcon(true));
         row.appendChild(name);
         fragment.appendChild(children);
         row.setAttribute("aria-expanded", "false");
@@ -644,6 +731,7 @@ PAGE_JS = r"""
         link.textContent = entry.name;
         link.title = entry.name;
         row.appendChild(spacer);
+        row.appendChild(makeIcon(false));
         row.appendChild(link);
       }
       return fragment;
@@ -655,16 +743,106 @@ PAGE_JS = r"""
       children.hidden = false;
       expandedFolders[key] = true;
       saveExplorerState();
-      if (row._loaded) return;
-      row._loaded = true;
-      loadExplorer(children, entry.href, depth + 1);
+      if (row._loaded || row._loading) return;
+      row._loading = true;
+      loadExplorer(children, entry.href, depth + 1, function (ok) {
+        row._loading = false;
+        row._loaded = ok;
+      });
     }
 
-    explorerToggle.addEventListener("click", function () { setExplorer(true, true); });
-    if (explorerClose) explorerClose.addEventListener("click", closeExplorer);
+    if (explorerResize) {
+      var dragStart = null, dragWidth = 0;
+      explorerResize.addEventListener("pointerdown", function (event) {
+        if (event.button !== 0) return;
+        event.preventDefault();
+        dragStart = event.clientX;
+        dragWidth = appliedWidth;
+        document.body.classList.add("lr-resizing");
+        try { explorerResize.setPointerCapture(event.pointerId); } catch (e) {}
+      });
+      explorerResize.addEventListener("pointermove", function (event) {
+        if (dragStart === null) return;
+        setWidth(dragWidth + event.clientX - dragStart, false);
+      });
+      function stopDrag(event) {
+        if (dragStart === null) return;
+        dragStart = null;
+        document.body.classList.remove("lr-resizing");
+        try { explorerResize.releasePointerCapture(event.pointerId); } catch (e) {}
+        setWidth(appliedWidth, true);
+        explorerResize.blur();
+      }
+      explorerResize.addEventListener("pointerup", stopDrag);
+      explorerResize.addEventListener("pointercancel", stopDrag);
+      explorerResize.addEventListener("dblclick", function () {
+        setWidth(DEFAULT_WIDTH, true);
+      });
+      explorerResize.addEventListener("keydown", function (event) {
+        var width = appliedWidth;
+        var step = event.shiftKey ? 64 : 16;
+        if (event.key === "ArrowLeft") {
+          event.preventDefault();
+          setWidth(width - step, true);
+        } else if (event.key === "ArrowRight") {
+          event.preventDefault();
+          setWidth(width + step, true);
+        } else if (event.key === "Home") {
+          event.preventDefault();
+          setWidth(minExplorerWidth(), true);
+        } else if (event.key === "End") {
+          event.preventDefault();
+          setWidth(maxExplorerWidth(), true);
+        }
+      });
+    }
 
+    var widthQueued = false;
+    window.addEventListener("resize", function () {
+      if (widthQueued) return;
+      widthQueued = true;
+      requestAnimationFrame(function () {
+        widthQueued = false;
+        setWidth(preferredWidth, false);
+      });
+    });
+
+    if (homeOpen) {
+      homeOpen.addEventListener("click", function () {
+        setExplorer(true, true);
+        if (explorerClose) explorerClose.focus();
+      });
+    }
+    explorerToggle.addEventListener("click", function () {
+      setExplorer(true, true);
+      if (explorerClose) explorerClose.focus();
+    });
+    if (explorerClose) explorerClose.addEventListener("click", closeExplorer);
+    if (explorerScrim) {
+      explorerScrim.addEventListener("click", closeExplorer);
+    }
+
+    // A narrow window uses the explorer as an overlay, so a click outside or
+    // Escape closes it again.
+    document.addEventListener("pointerdown", function (event) {
+      if (window.innerWidth > 700 || explorer.hidden) return;
+      if (event.target === explorerScrim || explorer.contains(event.target)) return;
+      if (explorerToggle.contains(event.target)) return;
+      setExplorer(false, true);
+    });
+    document.addEventListener("keydown", function (event) {
+      if (event.key !== "Escape" || explorer.hidden) return;
+      if (!explorer.contains(document.activeElement)) return;
+      event.preventDefault();
+      closeExplorer();
+    });
+
+    setWidth(preferredWidth, false);
     var savedExplorer = read("lr-explorer");
     setExplorer(savedExplorer === null ? window.innerWidth > 700 : savedExplorer === "1", false);
+    document.documentElement.classList.remove("lr-explorer-pending");
+  } else {
+    document.documentElement.classList.remove("lr-explorer-pending");
   }
 
   // Back to top: appears above the settings button after scrolling down.
@@ -705,93 +883,6 @@ PAGE_JS = r"""
     else if (previewLink && e.key === "p") goToView(previewLink);
     else if (rawLink && e.key === "r") goToView(rawLink);
   });
-})();
-"""
-
-# Directory listing: sorting and folder sizes.
-LISTING_JS = r"""
-(function () {
-  var list = document.getElementById("lr-listing");
-  var body = document.getElementById("lr-rows");
-  if (!list || !body) return;
-
-  var rows = Array.prototype.slice.call(body.querySelectorAll(".row[data-name]"));
-  var DEFAULT_DIRECTION = { name: "asc", size: "desc", mtime: "desc" };
-  var collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
-  var state = { key: "name", direction: "asc" };
-
-  try {
-    var saved = (sessionStorage.getItem("lr-sort") || "").split(":");
-    if (DEFAULT_DIRECTION[saved[0]] && (saved[1] === "asc" || saved[1] === "desc")) {
-      state = { key: saved[0], direction: saved[1] };
-    }
-  } catch (e) {}
-
-  function sortRows() {
-    var sign = state.direction === "asc" ? 1 : -1;
-    rows.sort(function (a, b) {
-      if (a.dataset.dir !== b.dataset.dir) return a.dataset.dir === "1" ? -1 : 1;  // folders stay first
-      var result = state.key === "name"
-        ? collator.compare(a.dataset.name, b.dataset.name)
-        : (+a.dataset[state.key]) - (+b.dataset[state.key]);
-      return result ? result * sign : collator.compare(a.dataset.name, b.dataset.name);
-    });
-    var fragment = document.createDocumentFragment();
-    rows.forEach(function (row) { fragment.appendChild(row); });
-    body.appendChild(fragment);
-  }
-
-  function markHeaders() {
-    list.querySelectorAll("[data-key]").forEach(function (button) {
-      var active = button.dataset.key === state.key;
-      button.parentNode.setAttribute("aria-sort",
-        active ? (state.direction === "asc" ? "ascending" : "descending") : "none");
-    });
-  }
-
-  list.querySelector(".lhead").addEventListener("click", function (e) {
-    var button = e.target.closest("[data-key]");
-    if (!button) return;
-    var key = button.dataset.key;
-    state = key === state.key
-      ? { key: key, direction: state.direction === "asc" ? "desc" : "asc" }
-      : { key: key, direction: DEFAULT_DIRECTION[key] };
-    try { sessionStorage.setItem("lr-sort", state.key + ":" + state.direction); } catch (err) {}
-    sortRows();
-    markHeaders();
-  });
-
-  markHeaders();
-  if (state.key !== "name" || state.direction !== "asc") sortRows();
-
-  // Folder sizes arrive one by one (two at a time) so a huge folder never blocks the page.
-  var queue = rows.filter(function (row) { return row.dataset.dir === "1"; });
-  var running = 0, resortTimer = null;
-
-  function resortSoon() {
-    if (state.key !== "size" || resortTimer) return;
-    resortTimer = setTimeout(function () { resortTimer = null; sortRows(); }, 150);
-  }
-
-  function loadSize(row) {
-    var cell = row.querySelector(".size");
-    return fetch("/__size?path=" + encodeURIComponent(location.pathname + row.dataset.href))
-      .then(function (response) { if (!response.ok) throw new Error(); return response.json(); })
-      .then(function (info) {
-        row.dataset.size = info.size;
-        cell.textContent = info.text;
-        if (info.partial) cell.title = "Partial total: counting stopped early because the folder is very large.";
-      })
-      .catch(function () { cell.textContent = "\u2014"; });
-  }
-
-  function pump() {
-    while (running < 2 && queue.length) {
-      running++;
-      loadSize(queue.shift()).then(function () { running--; resortSoon(); pump(); });
-    }
-  }
-  pump();
 })();
 """
 
@@ -1354,11 +1445,23 @@ def explorer_html():
         'stroke-width="2" stroke-linecap="round" stroke-linejoin="round">'
         '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>'
     )
+    folder_icon = (
+        '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" '
+        'stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+        '<path d="M3 6.5h6l2 2.5h10v9H3z"/></svg>'
+    )
     return (
+        '<div id="lr-explorer-scrim" class="explorer-scrim" aria-hidden="true"></div>'
         '<aside id="lr-explorer" class="explorer" aria-label="File explorer" hidden>'
-        '<div class="explorer-head"><strong id="lr-explorer-title">Files</strong>'
+        '<div class="explorer-head"><div class="explorer-title">'
+        f'{folder_icon}<strong id="lr-explorer-title">Files</strong></div>'
         '<button id="lr-explorer-close" type="button" aria-label="Close file explorer" '
         'title="Close file explorer">&times;</button></div>'
+        '<div id="lr-explorer-resize" class="explorer-resize" role="separator" '
+        'aria-orientation="vertical" aria-label="Resize file explorer" '
+        'aria-controls="lr-explorer" aria-valuemin="180" aria-valuemax="700" '
+        'aria-valuenow="250" aria-valuetext="250 pixels" tabindex="0" '
+        'title="Drag to resize; double-click to reset"></div>'
         '<div id="lr-tree" class="tree" role="tree" aria-label="Files"></div></aside>'
         '<button id="lr-explorer-toggle" class="explorer-toggle" type="button" '
         'aria-label="Open file explorer" title="File explorer" aria-expanded="false" '
@@ -1555,87 +1658,36 @@ def inject_reload(data):
     return data[:index] + snippet + data[index:]
 
 
-def describe_entry(entry, root):
-    """Return (is_dir, size, mtime) or None if the entry must be hidden."""
+def entry_is_dir(entry, root):
+    """True for a visible directory, False for a file, or None if it must be hidden."""
     try:
         if entry.is_symlink() and not is_inside(os.path.realpath(entry.path), root):
             return None  # symlink pointing outside the served root
-        info = entry.stat()
-        return stat.S_ISDIR(info.st_mode), info.st_size, info.st_mtime
+        return stat.S_ISDIR(entry.stat().st_mode)
     except OSError:
         return None  # broken link or unreadable entry
 
 
-def scan_folder_size(path):
-    """Total size of the regular files below path (symlinks are not followed).
-
-    Returns (bytes, complete). complete is False when a limit stopped the count.
-    """
-    total = 0
-    seen = 0
-    deadline = time.monotonic() + FOLDER_SIZE_SECONDS
-    pending = [path]
-    while pending:
-        try:
-            with os.scandir(pending.pop()) as iterator:
-                for entry in iterator:
-                    seen += 1
-                    if seen > FOLDER_SIZE_LIMIT or (seen % 1024 == 0 and time.monotonic() > deadline):
-                        return total, False
-                    try:
-                        if entry.is_symlink():
-                            continue
-                        if entry.is_dir(follow_symlinks=False):
-                            pending.append(entry.path)
-                        else:
-                            total += entry.stat(follow_symlinks=False).st_size
-                    except OSError:
-                        continue
-        except OSError:
-            continue  # unreadable folder: skip it
-    return total, True
-
-
-def render_listing(root, root_name, url_path, entries):
-    rows = []
-    for entry in entries:
-        details = describe_entry(entry, root)
-        if details:
-            rows.append((entry.name, *details))
-    rows.sort(key=lambda row: (not row[1], row[0].lower()))
-
-    items = []
-    if url_path != "/":
-        items.append('<div class="row up" role="row"><a class="name" href="../">..</a></div>')
-    for name, is_dir, size, mtime in rows:
-        href = html.escape(quote(name) + ("/" if is_dir else ""))
-        modified = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M")
-        items.append(
-            '<div class="row" role="row" data-name="%s" data-dir="%d" data-size="%d" data-mtime="%d" '
-            'data-href="%s"><a class="name" href="%s">%s</a><span class="size">%s</span>'
-            '<span class="date">%s</span></div>'
-            % (html.escape(name), is_dir, -1 if is_dir else size, mtime, href, href,
-               html.escape(name), "\u2026" if is_dir else human_size(size), modified)
-        )
-    if not rows:
-        items.append('<div class="empty">This folder is empty</div>')
-
-    header = (
-        '<div class="lhead" role="row">'
-        '<div class="c-name" role="columnheader" aria-sort="ascending">'
-        '<button type="button" data-key="name">Name<span class="arrow"></span></button></div>'
-        '<div class="c-size" role="columnheader" aria-sort="none">'
-        '<button type="button" data-key="size">Size<span class="arrow"></span></button></div>'
-        '<div class="c-date" role="columnheader" aria-sort="none">'
-        '<button type="button" data-key="mtime">Modified<span class="arrow"></span></button></div></div>'
+def render_home(root_name, url_path):
+    """Landing page for a folder; the file explorer is the navigation."""
+    parts = [part for part in unquote(url_path).split("/") if part]
+    name = parts[-1] if parts else root_name
+    folder = (
+        '<svg class="home-icon" viewBox="0 0 24 24" width="46" height="46" fill="none" '
+        'stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">'
+        '<path d="M3 6.5h6l2 2.5h10v9H3z"/></svg>'
     )
     body = (
-        f'<header><nav class="crumbs">{breadcrumbs(root_name, url_path)}</nav>'
-        f'<span class="meta">{len(rows)} items</span></header>'
-        f'<main><div class="listing" id="lr-listing" role="table" aria-label="Directory listing">'
-        f'{header}<div id="lr-rows">{"".join(items)}</div></div></main>'
+        f'<header><nav class="crumbs">{breadcrumbs(root_name, url_path)}</nav></header>'
+        f'<main class="home"><div class="home-card">{folder}'
+        f'<h1>{html.escape(name)}</h1>'
+        '<p>Choose a file from the explorer to start reading.</p>'
+        '<button id="lr-home-open" class="toolbtn home-open" type="button">'
+        'Open file explorer</button>'
+        '<p class="home-hint">Drag the explorer edge to show more of a long name.</p>'
+        '</div></main>'
     )
-    return page(f"Index of {unquote(url_path)}", body, dock_html(), LISTING_JS)
+    return page(f"{name} \u00b7 livereader", body, dock_html())
 
 
 # --------------------------------------------------------------------------
@@ -1732,8 +1784,6 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         if url.path == EVENTS_PATH:
             return self.serve_events()
-        if url.path == SIZE_PATH:
-            return self.serve_size(parse_qs(url.query).get("path", [""])[0])
         if url.path == TREE_PATH:
             return self.serve_tree(parse_qs(url.query).get("path", ["/"])[0])
 
@@ -1852,16 +1902,6 @@ class Handler(BaseHTTPRequestHandler):
         except ConnectionError:
             pass  # browser tab closed
 
-    def serve_size(self, url_path):
-        """JSON with the total size of one folder, for the directory listing."""
-        target = self.resolve(url_path)
-        if target is None or not os.path.isdir(target):
-            return self.send_text(404, "{}", "application/json")
-        size, complete = self.server.folder_size(target)
-        payload = {"size": size, "text": ("" if complete else "\u2265 ") + human_size(size),
-                   "partial": not complete}
-        self.send_text(200, json.dumps(payload), "application/json")
-
     def serve_tree(self, url_path):
         """JSON list of one folder, loaded by the file explorer on demand."""
         target = self.resolve(url_path or "/")
@@ -1873,10 +1913,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             with os.scandir(target) as iterator:
                 for entry in iterator:
-                    details = describe_entry(entry, self.server.root)
-                    if not details:
+                    is_dir = entry_is_dir(entry, self.server.root)
+                    if is_dir is None:
                         continue
-                    is_dir = details[0]
                     if is_dir and entry.name in IGNORED_DIRS:
                         continue
                     entries.append({
@@ -1903,15 +1942,9 @@ class Handler(BaseHTTPRequestHandler):
         index = os.path.join(directory, "index.html")
         if os.path.isfile(index):
             return self.serve_html(index)
-        try:
-            with os.scandir(directory) as iterator:
-                entries = list(iterator)
-        except PermissionError:
+        if not os.access(directory, os.R_OK | os.X_OK):
             return self.send_error_page(403, "Forbidden", "Permission denied.")
-        except OSError as error:
-            return self.send_error_page(500, "Server error", error.strerror or "Unexpected error.")
-        listing = render_listing(self.server.root, self.server.root_name, url.path, entries)
-        self.send_text(200, listing)
+        self.send_text(200, render_home(self.server.root_name, url.path))
 
     def serve_file(self, path, url):
         mime = mimetypes.guess_type(path)[0]
@@ -2054,20 +2087,6 @@ class LiveServer(ThreadingHTTPServer):
         self.root = root
         self.root_name = os.path.basename(root) or "/"
         self.notifier = ChangeNotifier()
-        self._size_cache = {}  # folder -> (change version, time, size, complete)
-
-    def folder_size(self, path):
-        """Cached folder size. An entry is reused until files change or it gets old."""
-        now = time.monotonic()
-        version = self.notifier.version
-        cached = self._size_cache.get(path)
-        if cached and cached[0] == version and now - cached[1] < SIZE_CACHE_SECONDS:
-            return cached[2], cached[3]
-        size, complete = scan_folder_size(path)
-        if len(self._size_cache) > 1000:
-            self._size_cache.clear()
-        self._size_cache[path] = (version, now, size, complete)
-        return size, complete
 
     def handle_error(self, request, client_address):
         if not isinstance(sys.exc_info()[1], ConnectionError):  # ignore closed tabs

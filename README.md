@@ -7,7 +7,7 @@ Python standard library only. No install step, no build step, no background serv
 ## Features
 
 - **Made for reading.** Markdown is rendered with a GitHub Dark look. JSON is pretty-printed. Source code is syntax highlighted. Minified JavaScript is formatted automatically.
-- **File explorer.** A folder tree on the left makes it quick to move between files. Folders load only when you open them, and the current file is highlighted. Close the panel to give the page full width, or reopen it from the button at the top left.
+- **File explorer.** A folder tree on the left makes it quick to move between files. Folders load only when you open them, long names are truncated cleanly, and the current file is highlighted. Drag the panel edge to resize it, close the panel to give the page full width, or reopen it from the button at the top left. Folder URLs open a clean landing page instead of a separate file table.
 - **Edit Markdown.** Click **Edit** on any Markdown file to switch straight to Raw with an editor. Save with the button or `Ctrl`+`S`; only Markdown files can be written. Leaving with unsaved changes asks for confirmation.
 - **Copy all and back to top.** Raw Markdown has a **Copy all** button. After scrolling down, a round arrow button appears above Settings and jumps back to the top.
 - **Copy on select.** Select text with the mouse and release; it is copied straight away, like in a terminal. A small **Copied** notice confirms it, and the selection stays in place.
@@ -17,7 +17,6 @@ Python standard library only. No install step, no build step, no background serv
 - **Word wrap toggle.** Turn wrapping on or off from the settings panel or with `w`, like in VS Code. Wrapped text reflows as you resize the window.
 - **Per-tab zoom.** Zoom in and out from the settings panel. The zoom level belongs to the tab, so other tabs and your browser's own zoom are not affected.
 - **Preview / Raw switch.** Flip between the rendered view and the exact file contents from the settings panel, or press `p` / `r`.
-- **Sortable file list.** Folders show their total size. Click Name, Size or Modified to sort in either direction.
 - **Automatic reload.** Create, edit, rename or delete a file and the page refreshes. Your scroll position is kept.
 - **Responsive.** Comfortable in narrow and half-screen windows as well as full screen.
 - **Light on resources.** File watching uses the Linux kernel (inotify), so nothing polls. Rendering happens in the browser, and libraries are only downloaded when a file needs them. Long code is split into blocks, and the browser only lays out the blocks near the viewport, so word wrap and zoom stay fast even on large files.
@@ -55,13 +54,14 @@ Local    http://127.0.0.1:43127/
 Press Ctrl+C to stop.
 ```
 
-Open the address in your browser and click a file to read it.
+Open the address in your browser and choose a file from the explorer.
 
 ### Reading controls
 
 | Control | Action |
 | --- | --- |
 | File explorer button (top left) | Open the left file tree; close it with the `×` inside the panel |
+| Explorer edge | Drag left or right to resize the tree; double-click to reset the width |
 | Settings button (bottom right) | Open the panel with the zoom, word wrap, contents and view controls |
 | `−` / `100%` / `+` | Zoom out, reset, zoom in |
 | Word wrap **On** / **Off** | Turn word wrap on or off |
@@ -76,23 +76,21 @@ Open the address in your browser and click a file to read it.
 | `t` | Open or close the contents box |
 | `p` / `r` | Switch to Preview / Raw |
 
-Zoom, word wrap, the file explorer and the file list sort order are remembered per tab. Word wrap is on by default.
+Zoom, word wrap, the explorer's open state and width, and expanded folders are remembered per tab. Word wrap is on by default.
 
 Selecting text with the mouse copies it as soon as you release the button. A small **Copied** notice appears, and the selection is left untouched so you can still press `Ctrl`+`C` if you prefer.
 
 ### File explorer
 
-The tree on the left mirrors the folder you are serving. Click a folder to expand it and a file to read it; the file you are viewing is highlighted, and the folders above it open automatically. Folders are loaded one at a time as you open them, so a large tree stays cheap. The panel opens by default on wide windows; close it with `×` and reopen it with the button at the top left. Heavy folders such as `.git` and `node_modules` are left out of the tree.
+The tree on the left mirrors the folder you are serving. Click a folder to expand it and a file to read it; the file you are viewing is highlighted, and the folders above it open automatically. Folders are loaded one at a time as you open them, so a large tree stays cheap. Long names end with an ellipsis and show the full name on hover.
+
+Drag the divider on the explorer's right edge to make the panel wider or narrower; the width is remembered for the tab. Double-click the divider to return to the default width, or focus it and use the arrow keys (hold `Shift` for larger steps). On narrow windows the explorer becomes an overlay and closes when you click outside it. The panel opens by default on wide windows; close it with `×` and reopen it with the button at the top left. Heavy folders such as `.git` and `node_modules` are left out of the tree.
+
+Opening a folder URL shows a short landing page pointing to the explorer. Folder navigation happens in the tree itself, so there is no separate table of names, sizes and dates.
 
 ### Editing Markdown
 
 Open a Markdown file and click **Edit** in the header. The reader switches to Raw and shows a plain-text editor. Save with the **Save** button or `Ctrl`+`S`, and use **Cancel** or `Esc` to discard changes; unsaved changes also prompt before you leave the page. Only `.md` and `.markdown` files are accepted by the save endpoint. While you are editing, automatic reload is paused so a change elsewhere cannot overwrite your text.
-
-### File list
-
-Click **Name**, **Size** or **Modified** to sort. Click the same column again to reverse the order. Folders always stay above files.
-
-Folder sizes are counted when you open the list, a couple of folders at a time, so a huge folder never blocks the page. Sizes are the total of the files inside, without following symlinks. A folder with an enormous number of files shows `≥` and a partial total after the counting limit is reached.
 
 ### Supported files
 
@@ -108,7 +106,7 @@ Folder sizes are counted when you open the list, a couple of folders at a time, 
 | HTML | Served as a normal web page with auto-reload added |
 | Anything else | A notice instead of a broken page |
 
-A folder that contains an `index.html` serves that page instead of the file list.
+A folder that contains an `index.html` serves that page instead of the explorer landing page.
 
 ### Size limits
 
@@ -129,8 +127,7 @@ Highlighting is also skipped for files that contain lines longer than 20,000 cha
 - File changes are detected with inotify through `ctypes`. A single thread sleeps in the kernel until something changes, then tells open pages to reload through a Server-Sent Events stream.
 - The server never parses or highlights files. It sends the raw file and the browser renders it. Formatting and highlighting of code run in a Web Worker so they never freeze the page.
 - Long code is split into fixed-size blocks. The browser only lays out the blocks near the viewport, so changing word wrap or zoom does not reflow the whole file.
-- Folder sizes are computed on request by a plain directory scan, cached briefly, and limited in time and entry count.
-- The file explorer fetches one folder at a time from `/__tree`. Only expanded folders are loaded, and which folders are open is remembered for the tab.
+- The file explorer fetches one folder at a time from `/__tree`. Only expanded folders are loaded, the open folders are remembered for the tab, and the panel width is stored alongside them.
 - Markdown saves go to `/__save`, which checks the path, accepts only Markdown extensions, and replaces the file atomically so a failed write cannot leave it half-written.
 - The browser loads these libraries from [jsDelivr](https://www.jsdelivr.com/) at pinned versions, only when a file needs them, and caches them afterwards:
   - [marked](https://github.com/markedjs/marked) renders Markdown.
@@ -138,13 +135,13 @@ Highlighting is also skipped for files that contain lines longer than 20,000 cha
   - [highlight.js](https://highlightjs.org/) highlights code.
   - [js-beautify](https://github.com/beautifier/js-beautify) formats minified JavaScript.
 
-  Python has no equivalents in its standard library, and doing this in the browser keeps the server's CPU and memory use close to zero. Without internet access you still get the file list, plain text, images and HTML pages, and everything else falls back to plain text.
-- Zoom, word wrap, explorer state, open folders, sort order and scroll position are stored in the browser's `sessionStorage`, which is private to each tab.
+  Python has no equivalents in its standard library, and doing this in the browser keeps the server's CPU and memory use close to zero. Without internet access you still get the explorer, plain text, images and HTML pages, and everything else falls back to plain text.
+- Zoom, word wrap, the explorer's open state and width, expanded folders and scroll position are stored in the browser's `sessionStorage`, which is private to each tab.
 
 ## Security notes
 
 - The server listens on `127.0.0.1` only. Other devices cannot connect.
-- Every path is resolved to a real path and must stay inside the folder you serve. Symlinks that point outside it are hidden and blocked. The same check applies to folder listings and saves.
+- Every path is resolved to a real path and must stay inside the folder you serve. Symlinks that point outside it are hidden and blocked. The same check applies to explorer requests and saves.
 - Only Markdown files can be saved, and the save endpoint requires a custom request header. A cross-site page cannot send that header without a CORS preflight, which the server does not allow.
 - Rendered Markdown is sanitized before it is displayed.
 
