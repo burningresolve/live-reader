@@ -25,13 +25,14 @@ import select
 import stat
 import struct
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 # --------------------------------------------------------------------------
 # Configuration
@@ -47,6 +48,7 @@ PREVIEW_LIMIT = 10 * 1024 * 1024    # larger text files ask for confirmation ("R
 FORMAT_LIMIT = 8 * 1024 * 1024      # larger minified JS / JSON is shown as-is, not reformatted
 HIGHLIGHT_LIMIT = 3 * 1024 * 1024   # larger text is not highlighted unless you click "Highlight anyway"
 INJECT_LIMIT = 20 * 1024 * 1024     # larger HTML files are served without the reload script
+SAVE_LIMIT = 20 * 1024 * 1024       # largest Markdown file the editor will write back
 
 # Folder sizes in the directory listing (computed on demand, never in the background).
 FOLDER_SIZE_LIMIT = 250_000         # stop counting after this many entries in one folder
@@ -59,6 +61,8 @@ DEBOUNCE_SECONDS = 0.15
 HEARTBEAT_SECONDS = 15
 EVENTS_PATH = "/__events"
 SIZE_PATH = "/__size"
+TREE_PATH = "/__tree"
+SAVE_PATH = "/__save"
 IGNORED_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".cache"}
 
 # Browser libraries, pinned and loaded on demand (only when a file needs them).
@@ -72,6 +76,7 @@ LIBS = {
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".bmp", ".avif"}
 JSON_EXTENSIONS = {".json", ".map", ".geojson", ".webmanifest"}  # .map = source maps
+MARKDOWN_EXTENSIONS = {".md", ".markdown"}
 TEXT_KINDS = {"markdown", "json", "code"}
 
 LANGUAGES = {
@@ -98,13 +103,15 @@ CSS = r"""
 [hidden]{display:none!important}
 *{box-sizing:border-box}
 body{margin:0;background:#0d1117;color:#e6edf3;font:14px/1.5 -apple-system,"Segoe UI",Ubuntu,Roboto,sans-serif;
- -webkit-text-size-adjust:100%}
+ -webkit-text-size-adjust:100%;transition:padding-left .15s ease}
+body.lr-explorer-open{padding-left:250px}
 a{color:#58a6ff;text-decoration:none}
 a:hover{text-decoration:underline}
 button{font:inherit;color:inherit;cursor:pointer}
 
 body>header{display:flex;flex-wrap:wrap;gap:8px 16px;justify-content:space-between;align-items:center;
- padding:10px 16px;background:#161b22;border-bottom:1px solid #30363d}
+ padding:10px 16px 10px 60px;background:#161b22;border-bottom:1px solid #30363d}
+body.lr-explorer-open>header{padding-left:16px}
 .crumbs{font-weight:600;overflow-wrap:anywhere}
 .sep{color:#6e7681;margin:0 6px}
 .meta{display:flex;gap:12px;align-items:center;color:#8b949e}
@@ -112,6 +119,38 @@ body>header{display:flex;flex-wrap:wrap;gap:8px 16px;justify-content:space-betwe
 .seg a{padding:3px 14px;color:#8b949e}
 .seg a:hover{color:#e6edf3;text-decoration:none}
 .seg a.on{background:#30363d;color:#e6edf3}
+
+/* File explorer. It pushes the page instead of covering it, and loads folders lazily. */
+.explorer{position:fixed;top:0;bottom:0;left:0;z-index:8;display:flex;flex-direction:column;
+ width:250px;background:#161b22;border-right:1px solid #30363d;box-shadow:2px 0 12px rgba(0,0,0,.25)}
+.explorer-head{display:flex;justify-content:space-between;align-items:center;gap:8px;
+ min-height:49px;padding:7px 8px 7px 14px;border-bottom:1px solid #30363d}
+.explorer-head strong{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:.9em}
+.explorer-head button{width:34px;height:34px;flex:none;font-size:22px;line-height:1;color:#8b949e;
+ background:none;border:0;border-radius:6px}
+.explorer-head button:hover{background:#21262d;color:#e6edf3}
+.explorer-toggle{position:fixed;left:12px;top:10px;z-index:9;display:flex;align-items:center;
+ justify-content:center;width:38px;height:38px;border:1px solid #30363d;border-radius:8px;
+ background:#161b22;color:#c9d1d9;box-shadow:0 2px 8px rgba(0,0,0,.35)}
+.explorer-toggle:hover{background:#21262d;color:#fff}
+body.lr-explorer-open .explorer-toggle{display:none}
+.tree{flex:1;overflow:auto;padding:6px 0 60px;font-size:13px;line-height:1.4}
+.tree-row{display:flex;align-items:center;min-height:27px;padding-right:8px;white-space:nowrap}
+.tree-row:hover{background:#21262d}
+.tree-row.current{background:#1f6feb33;box-shadow:inset 2px 0 0 #1f6feb}
+.tree-row.current .tree-name,.tree-row.current .tree-dir{color:#58a6ff}
+.tree-chevron{flex:0 0 20px;height:27px;display:flex;align-items:center;justify-content:center;
+ padding:0;border:0;background:none;color:#8b949e;font-size:10px}
+.tree-chevron::before{content:"\25B8";transition:transform .12s}
+.tree-row.open>.tree-chevron::before{transform:rotate(90deg)}
+.tree-spacer{flex:0 0 20px}
+.tree-name,.tree-dir{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+ padding:0;border:0;background:none;color:#c9d1d9;font:inherit;text-align:left;text-decoration:none}
+.tree-name:hover{color:#e6edf3;text-decoration:none}
+.tree-dir:hover{color:#e6edf3}
+.tree-row.dir .tree-dir{font-weight:500}
+.tree-empty,.tree-error{padding:8px 14px;color:#8b949e;font-size:12px}
+.tree-error{color:#f85149}
 
 main{max-width:1100px;margin:0 auto;padding:16px 16px 96px;font-size:calc(16px*var(--zoom,1));
  container-type:inline-size}
@@ -164,6 +203,17 @@ html.lr-wrap pre{white-space:pre-wrap;overflow-wrap:anywhere}
 .lr-chunked{display:block}
 .lr-chunk{display:block;content-visibility:auto;contain-intrinsic-size:auto 4000px}
 html:not(.lr-wrap) .lr-chunked{width:var(--lr-code-width,auto)}
+.editor{display:block;width:100%;min-height:70vh;margin:0;padding:1em;background:#161b22;
+ border:1px solid #30363d;border-radius:6px;color:#e6edf3;resize:vertical;
+ font:.85em/1.5 "Ubuntu Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;tab-size:4}
+.editor:focus{outline:2px solid #1f6feb;outline-offset:-1px}
+.file-tools{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.toolbtn{padding:3px 10px;border:1px solid #30363d;border-radius:6px;background:#21262d;
+ color:#c9d1d9;font-size:.85em;line-height:1.5}
+.toolbtn:hover{background:#30363d;color:#fff;text-decoration:none}
+.toolbtn.primary{background:#238636;border-color:#2ea043;color:#fff}
+.toolbtn.primary:hover{background:#2ea043}
+.toolbtn:disabled{opacity:.6;cursor:default}
 
 .markdown{max-width:52em;margin:0 auto;line-height:1.65;overflow-wrap:break-word}
 .markdown :is(h1,h2,h3,h4,h5,h6){margin:1.5em 0 .75em;line-height:1.25;scroll-margin-top:16px}
@@ -181,11 +231,14 @@ html:not(.lr-wrap) .lr-chunked{width:var(--lr-code-width,auto)}
 .markdown img{max-width:100%}
 .markdown hr{border:0;border-top:1px solid #30363d;margin:1.5em 0}
 
-.dock{position:fixed;right:16px;bottom:16px;display:flex;gap:8px;align-items:center;z-index:5}
+.dock{position:fixed;right:16px;bottom:16px;display:flex;flex-direction:column;gap:8px;align-items:center;z-index:5}
 .dock button{border:0;background:none}
 .dock .fab{display:flex;align-items:center;justify-content:center;width:50px;height:50px;border-radius:50%;
  background:#1f6feb;color:#fff;box-shadow:0 4px 14px rgba(0,0,0,.45)}
 .dock .fab:hover,.dock .fab[aria-expanded="true"]{background:#388bfd}
+.dock .fab.top{background:#21262d;border:1px solid #30363d;color:#c9d1d9;box-shadow:0 4px 14px rgba(0,0,0,.35)}
+.dock .fab.top:hover{background:#30363d;color:#fff}
+body.lr-top .settings-panel,body.lr-top .toc{bottom:132px}
 
 .settings-panel{position:fixed;right:16px;bottom:80px;z-index:6;display:flex;flex-direction:column;
  width:min(300px,calc(100vw - 32px));max-height:min(70vh,560px);background:#161b22;
@@ -229,12 +282,18 @@ html:not(.lr-wrap) .lr-chunked{width:var(--lr-code-width,auto)}
 .copy-toast.show{opacity:1;transform:translate(-50%,0)}
 .copy-toast.warn{background:#9e6a03}
 
+@media(max-width:700px){
+ body.lr-explorer-open{padding-left:0}
+ .explorer{width:min(300px,86vw);box-shadow:0 0 30px rgba(0,0,0,.6)}
+}
 @media(max-width:600px){
  main{padding:12px 12px 96px}
- body>header{padding:8px 12px}
+ body>header{padding:8px 12px 8px 56px}
+ body.lr-explorer-open>header{padding-left:12px}
  .dock{right:12px;bottom:12px}
  .settings-panel{right:12px;bottom:76px;width:calc(100vw - 24px)}
  .toc{right:12px;bottom:76px;width:calc(100vw - 24px)}
+ body.lr-top .settings-panel,body.lr-top .toc{bottom:128px}
 }
 """
 
@@ -283,6 +342,36 @@ PAGE_JS = r"""
   function copySelection() {
     try { return document.execCommand("copy"); } catch (e) { return false; }
   }
+  // Used by "Copy all": select a temporary textarea so execCommand can work
+  // even when the Clipboard API is unavailable.
+  function copyTextViaTextarea(text) {
+    var area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.cssText = "position:fixed;top:-1000px;left:-1000px;opacity:0";
+    document.body.appendChild(area);
+    area.select();
+    var copied = false;
+    try { copied = document.execCommand("copy"); } catch (e) {}
+    area.remove();
+    return copied;
+  }
+  function copyText(text) {
+    function finish(copied) {
+      showToast(copied ? "Copied" : "Press Ctrl+C to copy", !copied);
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () {
+        finish(true);
+      }, function () {
+        finish(copyTextViaTextarea(text));
+      });
+    } else {
+      finish(copyTextViaTextarea(text));
+    }
+  }
+  window.lrToast = showToast;
+  window.lrCopy = copyText;
   function copyAfterSelection(e) {
     if (e.button !== 0) return;
     var selection = window.getSelection();
@@ -309,6 +398,12 @@ PAGE_JS = r"""
   var events = new EventSource("/__events");
   events.onmessage = function (e) {
     if (version !== null && e.data !== version) {
+      // Do not throw away unsaved edits, and give a just-saved page a moment
+      // before a reload can replace it.
+      if (window.lrEditing || (window.lrReloadPaused || 0) > Date.now()) {
+        version = e.data;
+        return;
+      }
       write(scrollKey, window.scrollY);
       location.reload();
     }
@@ -401,6 +496,196 @@ PAGE_JS = r"""
       if (settingsPanel.contains(e.target) || settingsButton.contains(e.target)) return;
       closeSettings();
     });
+  }
+
+  // File explorer. Only folders that are opened are fetched, so a large tree
+  // costs nothing until you navigate it.
+  var explorer = document.getElementById("lr-explorer");
+  var explorerTree = document.getElementById("lr-tree");
+  var explorerTitle = document.getElementById("lr-explorer-title");
+  var explorerToggle = document.getElementById("lr-explorer-toggle");
+  var explorerClose = document.getElementById("lr-explorer-close");
+  if (explorer && explorerTree && explorerToggle) {
+    var expandedFolders = {};
+    try {
+      (JSON.parse(read("lr-explorer-open") || "[]") || []).forEach(function (path) {
+        if (typeof path === "string") expandedFolders[path] = true;
+      });
+    } catch (e) {}
+    var explorerLoaded = false;
+    var currentPath = location.pathname;
+    try { currentPath = decodeURIComponent(currentPath); } catch (e) {}
+
+    function decoded(path) {
+      try { return decodeURIComponent(path); } catch (e) { return path; }
+    }
+    function saveExplorerState() {
+      write("lr-explorer-open", JSON.stringify(Object.keys(expandedFolders)));
+    }
+    // The folders above the current page are open, like in an editor.
+    var parts = currentPath.split("/").filter(Boolean);
+    var parents = currentPath.charAt(currentPath.length - 1) === "/" ? parts : parts.slice(0, -1);
+    var prefix = "";
+    parents.forEach(function (part) {
+      prefix += "/" + part;
+      expandedFolders[prefix + "/"] = true;
+    });
+    saveExplorerState();
+
+    function setExplorer(open, remember) {
+      explorer.hidden = !open;
+      document.body.classList.toggle("lr-explorer-open", open);
+      explorerToggle.setAttribute("aria-expanded", open ? "true" : "false");
+      if (remember) write("lr-explorer", open ? "1" : "0");
+      if (open && !explorerLoaded) {
+        explorerLoaded = true;
+        loadExplorer(explorerTree, "/", 0);
+      }
+      if (open) {
+        var current = explorerTree.querySelector(".tree-row.current");
+        if (current) setTimeout(function () { current.scrollIntoView({ block: "nearest" }); }, 0);
+      }
+    }
+    function closeExplorer() {
+      setExplorer(false, true);
+      explorerToggle.focus();
+    }
+
+    function loadExplorer(container, path, depth) {
+      var status = document.createElement("div");
+      status.className = "tree-empty";
+      status.textContent = "Loading\u2026";
+      container.appendChild(status);
+      fetch("/__tree?path=" + encodeURIComponent(path))
+        .then(function (response) {
+          if (!response.ok) throw new Error();
+          return response.json();
+        })
+        .then(function (data) {
+          status.remove();
+          if (path === "/" && data.name && explorerTitle) explorerTitle.textContent = data.name;
+          showEntries(container, data.entries || [], depth);
+        })
+        .catch(function () {
+          status.className = "tree-error";
+          status.textContent = "Could not load this folder.";
+        });
+    }
+
+    function showEntries(container, entries, depth) {
+      if (!entries.length) {
+        var empty = document.createElement("div");
+        empty.className = "tree-empty";
+        empty.textContent = "No files";
+        container.appendChild(empty);
+        return;
+      }
+      entries.forEach(function (entry) {
+        container.appendChild(makeTreeEntry(entry, depth));
+      });
+    }
+
+    function makeTreeEntry(entry, depth) {
+      var key = decoded(entry.href);
+      var row = document.createElement("div");
+      row.className = "tree-row" + (entry.dir ? " dir" : "");
+      row.setAttribute("role", "treeitem");
+      row.style.paddingLeft = (6 + depth * 14) + "px";
+      row.dataset.path = entry.href;
+      row._depth = depth;
+      if (key === currentPath) {
+        row.classList.add("current");
+        setTimeout(function () { row.scrollIntoView({ block: "nearest" }); }, 0);
+      }
+      var fragment = document.createDocumentFragment();
+      fragment.appendChild(row);
+
+      if (entry.dir) {
+        var children = document.createElement("div");
+        children.className = "tree-children";
+        children.setAttribute("role", "group");
+        children.hidden = true;
+        var chevron = document.createElement("button");
+        chevron.type = "button";
+        chevron.className = "tree-chevron";
+        chevron.tabIndex = -1;
+        chevron.setAttribute("aria-label", "Toggle " + entry.name);
+        var name = document.createElement("button");
+        name.type = "button";
+        name.className = "tree-dir";
+        name.textContent = entry.name;
+        name.title = entry.name;
+        row.appendChild(chevron);
+        row.appendChild(name);
+        fragment.appendChild(children);
+        row.setAttribute("aria-expanded", "false");
+
+        function toggle(event) {
+          event.stopPropagation();
+          if (row.classList.contains("open")) {
+            row.classList.remove("open");
+            row.setAttribute("aria-expanded", "false");
+            children.hidden = true;
+            delete expandedFolders[key];
+            saveExplorerState();
+          } else {
+            openEntry(row, entry, key, children, depth);
+          }
+        }
+        chevron.addEventListener("click", toggle);
+        name.addEventListener("click", toggle);
+        if (expandedFolders[key]) openEntry(row, entry, key, children, depth);
+      } else {
+        var spacer = document.createElement("span");
+        spacer.className = "tree-spacer";
+        var link = document.createElement("a");
+        link.className = "tree-name";
+        link.href = entry.href;
+        link.textContent = entry.name;
+        link.title = entry.name;
+        row.appendChild(spacer);
+        row.appendChild(link);
+      }
+      return fragment;
+    }
+
+    function openEntry(row, entry, key, children, depth) {
+      row.classList.add("open");
+      row.setAttribute("aria-expanded", "true");
+      children.hidden = false;
+      expandedFolders[key] = true;
+      saveExplorerState();
+      if (row._loaded) return;
+      row._loaded = true;
+      loadExplorer(children, entry.href, depth + 1);
+    }
+
+    explorerToggle.addEventListener("click", function () { setExplorer(true, true); });
+    if (explorerClose) explorerClose.addEventListener("click", closeExplorer);
+
+    var savedExplorer = read("lr-explorer");
+    setExplorer(savedExplorer === null ? window.innerWidth > 700 : savedExplorer === "1", false);
+  }
+
+  // Back to top: appears above the settings button after scrolling down.
+  var topButton = document.getElementById("lr-top");
+  if (topButton) {
+    var topQueued = false;
+    function updateTopButton() {
+      topQueued = false;
+      var show = window.scrollY > 300;
+      topButton.hidden = !show;
+      document.body.classList.toggle("lr-top", show);
+    }
+    window.addEventListener("scroll", function () {
+      if (topQueued) return;
+      topQueued = true;
+      requestAnimationFrame(updateTopButton);
+    }, { passive: true });
+    topButton.addEventListener("click", function () {
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    });
+    updateTopButton();
   }
 
   // Keyboard: + - 0 zoom, w wrap, t contents box, p/r preview and raw.
@@ -557,6 +842,15 @@ function workerMain() {
   var notes = [];
   var status = "";
   var shown = false;
+  var rawText = "";
+  var loaded = false;
+  var editor = null;
+  var editing = false;
+  var originalText = "";
+  var copyAllButton = document.getElementById("lr-copy-all");
+  var editButton = document.getElementById("lr-edit");
+  var saveButton = document.getElementById("lr-save");
+  var cancelButton = document.getElementById("lr-cancel");
 
   function refreshNote() {
     noteText.textContent = notes.concat(status ? [status] : []).join(" ");
@@ -681,6 +975,124 @@ function workerMain() {
     buildToc();
     if (!shown) { shown = true; finish(); }
   }
+
+  // ---- raw Markdown editing ----
+
+  function editingUi(on) {
+    editing = on;
+    window.lrEditing = on;
+    if (editButton) editButton.hidden = on;
+    if (saveButton) saveButton.hidden = !on;
+    if (cancelButton) cancelButton.hidden = !on;
+  }
+
+  function ensureEditor() {
+    if (editor) return editor;
+    editor = document.createElement("textarea");
+    editor.id = "lr-editor";
+    editor.className = "editor";
+    editor.spellcheck = false;
+    editor.setAttribute("aria-label", "Markdown source");
+    editor.addEventListener("keydown", function (event) {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
+        event.preventDefault();
+        saveFile();
+      } else if (event.key === "Escape") {
+        event.preventDefault();
+        cancelEditing();
+      } else if (event.key === "Tab") {
+        event.preventDefault();
+        var start = editor.selectionStart, end = editor.selectionEnd;
+        editor.value = editor.value.slice(0, start) + "  " + editor.value.slice(end);
+        editor.selectionStart = editor.selectionEnd = start + 2;
+      }
+    });
+    return editor;
+  }
+
+  function startEditing(text) {
+    if (editing) return;
+    var pre = el.closest("pre");
+    originalText = text;
+    var area = ensureEditor();
+    area.value = text;
+    if (pre) {
+      pre.hidden = true;
+      if (!area.parentNode) pre.parentNode.insertBefore(area, pre.nextSibling);
+    }
+    area.hidden = false;
+    editingUi(true);
+    if (CFG.edit) {
+      CFG.edit = false;
+      try {
+        var clean = location.pathname + "?view=raw" + (CFG.force ? "&force=1" : "");
+        history.replaceState(null, "", clean);
+      } catch (e) {}
+    }
+    area.focus();
+  }
+
+  function finishEditing(text, message) {
+    editingUi(false);
+    if (editor) editor.hidden = true;
+    renderRawMarkdown(text);
+    rawText = text;
+    originalText = text;
+    var pre = el.closest("pre");
+    if (pre) pre.hidden = false;
+    if (message && window.lrToast) window.lrToast(message);
+  }
+
+  function cancelEditing() {
+    if (!editing) return;
+    if (editor && editor.value !== originalText && !window.confirm("Discard your changes?")) return;
+    finishEditing(originalText);
+  }
+
+  function saveFile() {
+    if (!editing || !editor || !saveButton || saveButton.disabled) return;
+    var value = editor.value;
+    var label = saveButton.textContent;
+    saveButton.disabled = true;
+    if (cancelButton) cancelButton.disabled = true;
+    saveButton.textContent = "Saving\u2026";
+    fetch(CFG.savePath + "?path=" + encodeURIComponent(CFG.path), {
+      method: "POST",
+      headers: { "Content-Type": "text/plain;charset=UTF-8", "X-Live-Reader": "save" },
+      body: value
+    }).then(function (response) {
+      if (!response.ok) throw new Error("server said " + response.status);
+      window.lrReloadPaused = Date.now() + 2500;
+      finishEditing(value, "Saved");
+    }).catch(function (error) {
+      if (window.lrToast) window.lrToast("Could not save: " + error.message, true);
+    }).then(function () {
+      saveButton.disabled = false;
+      if (cancelButton) cancelButton.disabled = false;
+      saveButton.textContent = label;
+    });
+  }
+
+  if (copyAllButton) {
+    copyAllButton.addEventListener("click", function () {
+      if (!loaded) return;
+      if (window.lrCopy) window.lrCopy(editing && editor ? editor.value : rawText);
+    });
+  }
+  if (editButton) {
+    editButton.addEventListener("click", function (event) {
+      if (CFG.mode !== "raw" || !loaded) return;  // preview: follow the link to raw
+      event.preventDefault();
+      startEditing(editing && editor ? editor.value : rawText);
+    });
+  }
+  if (saveButton) saveButton.addEventListener("click", saveFile);
+  if (cancelButton) cancelButton.addEventListener("click", cancelEditing);
+  window.addEventListener("beforeunload", function (event) {
+    if (!editing || !editor || editor.value === originalText) return;
+    event.preventDefault();
+    event.returnValue = "";
+  });
 
   function load(url) {
     if (!loading[url]) {
@@ -814,7 +1226,18 @@ function workerMain() {
   function buildToc() {
     if (!tocButton) return;
     var found = el.querySelectorAll("h1,h2,h3,h4,[data-toc-level]");
-    if (found.length < 2) return;
+    var control = document.getElementById("lr-contents-control");
+    if (found.length < 2) {
+      headings = [];
+      active = null;
+      tocList.textContent = "";
+      if (toc) toc.hidden = true;
+      tocButton.hidden = true;
+      tocButton.textContent = "Open";
+      tocButton.setAttribute("aria-expanded", "false");
+      if (control) control.hidden = true;
+      return;
+    }
     var base = 6, counts = {}, fragment = document.createDocumentFragment();
     headings = [];
     tocList.textContent = "";
@@ -835,7 +1258,6 @@ function workerMain() {
       headings.push({ el: h, id: h.id, link: link });
     });
     tocList.appendChild(fragment);
-    var control = document.getElementById("lr-contents-control");
     if (control) control.hidden = false;
     tocButton.hidden = false;
   }
@@ -902,9 +1324,15 @@ function workerMain() {
       var response = await fetch(CFG.rawUrl);
       if (!response.ok) throw new Error(response.status + " " + response.statusText);
       text = await response.text();
+      rawText = text;
+      loaded = true;
       if (CFG.mode === "raw") {
-        if (CFG.kind === "markdown") renderRawMarkdown(text);
-        else showText(text);
+        if (CFG.kind === "markdown") {
+          renderRawMarkdown(text);
+          if (CFG.edit) startEditing(text);
+        } else {
+          showText(text);
+        }
       }
       else if (CFG.kind === "markdown") await renderMarkdown(text);
       else renderCode(text);
@@ -919,6 +1347,25 @@ function workerMain() {
 """
 
 
+def explorer_html():
+    """The left-hand file tree shell. Its contents are loaded by PAGE_JS."""
+    panel_icon = (
+        '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" '
+        'stroke-width="2" stroke-linecap="round" stroke-linejoin="round">'
+        '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>'
+    )
+    return (
+        '<aside id="lr-explorer" class="explorer" aria-label="File explorer" hidden>'
+        '<div class="explorer-head"><strong id="lr-explorer-title">Files</strong>'
+        '<button id="lr-explorer-close" type="button" aria-label="Close file explorer" '
+        'title="Close file explorer">&times;</button></div>'
+        '<div id="lr-tree" class="tree" role="tree" aria-label="Files"></div></aside>'
+        '<button id="lr-explorer-toggle" class="explorer-toggle" type="button" '
+        'aria-label="Open file explorer" title="File explorer" aria-expanded="false" '
+        f'aria-controls="lr-explorer">{panel_icon}</button>'
+    )
+
+
 def page(title, body, dock="", script=""):
     """Wrap body HTML in the shared dark page layout.
 
@@ -930,7 +1377,8 @@ def page(title, body, dock="", script=""):
         '<meta name="color-scheme" content="dark">'
         f"<title>{html.escape(title)}</title>"
         f"<script>{PAGE_INIT_JS}</script><style>{CSS}</style></head>"
-        f"<body>{body}{dock}<script>{script}</script><script>{PAGE_JS}</script></body></html>"
+        f"<body>{body}{dock}{explorer_html()}<script>{script}</script>"
+        f"<script>{PAGE_JS}</script></body></html>"
     )
 
 
@@ -981,7 +1429,12 @@ def dock_html(with_wrap=False, with_contents=False, view=""):
         'a1.65 1.65 0 0 0-1.51 1z"/></svg>'
     )
     return (
-        '<div class="dock"><button id="lr-settings" class="fab" aria-label="Settings" '
+        '<div class="dock">'
+        '<button id="lr-top" class="fab top" type="button" aria-label="Back to top" '
+        'title="Back to top" hidden><svg viewBox="0 0 24 24" width="22" height="22" fill="none" '
+        'stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">'
+        '<path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg></button>'
+        '<button id="lr-settings" class="fab" aria-label="Settings" '
         f'title="Settings" aria-expanded="false" aria-controls="lr-settings-panel">{gear}</button></div>'
         '<div id="lr-settings-panel" class="settings-panel" role="dialog" aria-label="Settings" hidden>'
         '<div class="panel-head"><strong>Settings</strong>'
@@ -1050,7 +1503,7 @@ def classify(path, mime):
     """Return (kind, language) where kind is markdown/json/code/image/native/binary."""
     name = os.path.basename(path).lower()
     extension = os.path.splitext(name)[1]
-    if extension in (".md", ".markdown"):
+    if extension in MARKDOWN_EXTENSIONS:
         return "markdown", "markdown"
     if extension in JSON_EXTENSIONS:
         return "json", "json"
@@ -1281,6 +1734,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.serve_events()
         if url.path == SIZE_PATH:
             return self.serve_size(parse_qs(url.query).get("path", [""])[0])
+        if url.path == TREE_PATH:
+            return self.serve_tree(parse_qs(url.query).get("path", ["/"])[0])
 
         full_path = self.resolve(url.path)
         if full_path is None:
@@ -1298,6 +1753,60 @@ class Handler(BaseHTTPRequestHandler):
             self.serve_directory(full_path, url)
         else:
             self.serve_file(full_path, url)
+
+    def do_POST(self):
+        url = urlsplit(self.path)
+        if url.path != SAVE_PATH:
+            return self.send_error_page(404, "Not found", "Nothing exists at this path.")
+        # A custom header cannot be sent by a simple cross-site form or fetch,
+        # and the server never answers CORS preflights.
+        if self.headers.get("X-Live-Reader") != "save":
+            return self.send_error_page(403, "Forbidden", "Missing save header.")
+        target = self.resolve(parse_qs(url.query).get("path", [""])[0])
+        if target is None:
+            return self.send_error_page(403, "Forbidden", "That path is outside the served directory.")
+        if os.path.splitext(target)[1].lower() not in MARKDOWN_EXTENSIONS:
+            return self.send_error_page(403, "Forbidden", "Only Markdown files can be edited.")
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = -1
+        if length < 0:
+            return self.send_text(400, '{"ok": false}', "application/json")
+        if length > SAVE_LIMIT:
+            self.close_connection = True
+            return self.send_text(413, '{"ok": false}', "application/json")
+        data = self.rfile.read(length)
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            return self.send_text(400, '{"ok": false}', "application/json")
+
+        temporary = None
+        try:
+            info = os.stat(target)
+            if not stat.S_ISREG(info.st_mode):
+                return self.send_error_page(404, "Not found", "This file no longer exists.")
+            descriptor, temporary = tempfile.mkstemp(
+                prefix=".livereader-", suffix=".tmp", dir=os.path.dirname(target))
+            with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as file:
+                file.write(text)
+            os.chmod(temporary, stat.S_IMODE(info.st_mode))
+            os.replace(temporary, target)
+            temporary = None
+        except FileNotFoundError:
+            return self.send_error_page(404, "Not found", "This file no longer exists.")
+        except PermissionError:
+            return self.send_error_page(403, "Forbidden", "Permission denied.")
+        except OSError as error:
+            return self.send_error_page(500, "Server error", error.strerror or "Unexpected error.")
+        finally:
+            if temporary:
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
+        self.send_text(200, json.dumps({"ok": True, "size": len(data)}), "application/json")
 
     def resolve(self, url_path):
         """Map a URL path to a real path inside the root, or None if it escapes the root."""
@@ -1353,6 +1862,37 @@ class Handler(BaseHTTPRequestHandler):
                    "partial": not complete}
         self.send_text(200, json.dumps(payload), "application/json")
 
+    def serve_tree(self, url_path):
+        """JSON list of one folder, loaded by the file explorer on demand."""
+        target = self.resolve(url_path or "/")
+        if target is None or not os.path.isdir(target):
+            return self.send_text(404, '{"entries": []}', "application/json")
+        parts = [part for part in unquote(url_path or "/").split("/") if part]
+        base = "/" + "/".join(quote(part) for part in parts) + "/" if parts else "/"
+        entries = []
+        try:
+            with os.scandir(target) as iterator:
+                for entry in iterator:
+                    details = describe_entry(entry, self.server.root)
+                    if not details:
+                        continue
+                    is_dir = details[0]
+                    if is_dir and entry.name in IGNORED_DIRS:
+                        continue
+                    entries.append({
+                        "name": entry.name,
+                        "dir": is_dir,
+                        "href": base + quote(entry.name) + ("/" if is_dir else ""),
+                    })
+        except PermissionError:
+            return self.send_text(403, '{"entries": []}', "application/json")
+        except OSError:
+            return self.send_text(500, '{"entries": []}', "application/json")
+        entries.sort(key=lambda item: (not item["dir"], item["name"].lower()))
+        name = self.server.root_name if base == "/" else os.path.basename(target.rstrip(os.sep))
+        payload = {"path": base, "name": name or self.server.root_name, "entries": entries}
+        self.send_text(200, json.dumps(payload), "application/json")
+
     def serve_directory(self, directory, url):
         if not url.path.endswith("/"):  # relative links need the trailing slash
             self.send_response(301)
@@ -1389,7 +1929,8 @@ class Handler(BaseHTTPRequestHandler):
             kind, language = classify(path, mime)
             if kind != "native":
                 mode = "raw" if query.get("view") == ["raw"] else "preview"
-                return self.serve_preview(path, url, kind, language, mode, "force" in query)
+                return self.serve_preview(path, url, kind, language, mode,
+                                          "force" in query, "edit" in query)
         self.serve_raw(path, mime)
 
     def serve_html(self, path):
@@ -1437,7 +1978,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(chunk)
                 remaining -= len(chunk)
 
-    def serve_preview(self, path, url, kind, language, mode, force):
+    def serve_preview(self, path, url, kind, language, mode, force, edit):
         """Reader page. The browser fetches the raw file and renders it itself."""
         try:
             size = os.path.getsize(path)
@@ -1447,8 +1988,25 @@ class Handler(BaseHTTPRequestHandler):
         raw_url = url.path + "?raw=1"
         raw_mode = mode == "raw"
         view = ""
-        dock = ""
+        dock = dock_html()
         script = ""
+        file_tools = ""
+
+        if kind == "markdown" and (size <= PREVIEW_LIMIT or force):
+            tools = []
+            if raw_mode:
+                tools.append(
+                    '<button id="lr-copy-all" class="toolbtn" type="button" '
+                    'title="Copy the whole file">Copy all</button>')
+            edit_url = url.path + "?view=raw&edit=1" + ("&force=1" if force else "")
+            tools.append(
+                f'<a id="lr-edit" class="toolbtn" href="{html.escape(edit_url)}" '
+                'title="Edit this Markdown file">Edit</a>')
+            if raw_mode:
+                tools.append(
+                    '<button id="lr-save" class="toolbtn primary" type="button" hidden>Save</button>'
+                    '<button id="lr-cancel" class="toolbtn" type="button" hidden>Cancel</button>')
+            file_tools = '<div class="file-tools">' + "".join(tools) + "</div>"
 
         if kind == "image":
             content = f'<div class="image"><img src="{html.escape(raw_url)}" alt="{html.escape(name)}"></div>'
@@ -1465,6 +2023,8 @@ class Handler(BaseHTTPRequestHandler):
                 view = view_control(url.path, raw_mode, force)
             config = json.dumps({
                 "kind": kind, "lang": language, "mode": mode, "rawUrl": raw_url,
+                "path": url.path, "savePath": SAVE_PATH, "force": force,
+                "edit": bool(edit and raw_mode and kind == "markdown"),
                 "minHint": ".min." in name.lower(),
                 "formatLimit": FORMAT_LIMIT, "highlightLimit": HIGHLIGHT_LIMIT, "libs": LIBS,
             }).replace("<", "\\u003c")
@@ -1480,7 +2040,7 @@ class Handler(BaseHTTPRequestHandler):
 
         body = (
             f'<header><nav class="crumbs">{breadcrumbs(self.server.root_name, url.path)}</nav>'
-            f'<div class="meta"><span>{human_size(size)}</span></div></header>'
+            f'<div class="meta"><span>{human_size(size)}</span>{file_tools}</div></header>'
             f"<main>{content}</main>"
         )
         self.send_text(200, page(name, body, dock, script))

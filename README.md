@@ -7,6 +7,9 @@ Python standard library only. No install step, no build step, no background serv
 ## Features
 
 - **Made for reading.** Markdown is rendered with a GitHub Dark look. JSON is pretty-printed. Source code is syntax highlighted. Minified JavaScript is formatted automatically.
+- **File explorer.** A folder tree on the left makes it quick to move between files. Folders load only when you open them, and the current file is highlighted. Close the panel to give the page full width, or reopen it from the button at the top left.
+- **Edit Markdown.** Click **Edit** on any Markdown file to switch straight to Raw with an editor. Save with the button or `Ctrl`+`S`; only Markdown files can be written. Leaving with unsaved changes asks for confirmation.
+- **Copy all and back to top.** Raw Markdown has a **Copy all** button. After scrolling down, a round arrow button appears above Settings and jumps back to the top.
 - **Copy on select.** Select text with the mouse and release; it is copied straight away, like in a terminal. A small **Copied** notice confirms it, and the selection stays in place.
 - **Works with real-world JavaScript.** Minified files, bundles, ES modules, JSX, obfuscated code and `.map` source maps are all handled. Formatting and highlighting run in a background worker, so the page stays responsive on large files.
 - **Settings panel.** Zoom, word wrap, the Markdown contents box and the Preview/Raw switch are grouped behind one floating button, so the page stays clean.
@@ -58,19 +61,32 @@ Open the address in your browser and click a file to read it.
 
 | Control | Action |
 | --- | --- |
+| File explorer button (top left) | Open the left file tree; close it with the `×` inside the panel |
 | Settings button (bottom right) | Open the panel with the zoom, word wrap, contents and view controls |
 | `−` / `100%` / `+` | Zoom out, reset, zoom in |
 | Word wrap **On** / **Off** | Turn word wrap on or off |
 | Contents **Open** / **Close** (Markdown only) | Open or close the list of sections |
 | View **Preview** / **Raw** | Switch between the rendered view and the exact file contents |
+| **Edit** (Markdown only) | Switch to Raw and open the editor |
+| **Copy all** (Markdown Raw) | Copy the whole file |
+| **Save** / **Cancel** | Save edits (`Ctrl`+`S`) or discard them |
+| Back-to-top arrow | Appears above Settings after scrolling; click it to return to the top |
 | `+` `-` `0` | Zoom in, zoom out, reset zoom |
 | `w` | Toggle word wrap |
 | `t` | Open or close the contents box |
 | `p` / `r` | Switch to Preview / Raw |
 
-Zoom, word wrap and the file list sort order are remembered per tab. Word wrap is on by default.
+Zoom, word wrap, the file explorer and the file list sort order are remembered per tab. Word wrap is on by default.
 
 Selecting text with the mouse copies it as soon as you release the button. A small **Copied** notice appears, and the selection is left untouched so you can still press `Ctrl`+`C` if you prefer.
+
+### File explorer
+
+The tree on the left mirrors the folder you are serving. Click a folder to expand it and a file to read it; the file you are viewing is highlighted, and the folders above it open automatically. Folders are loaded one at a time as you open them, so a large tree stays cheap. The panel opens by default on wide windows; close it with `×` and reopen it with the button at the top left. Heavy folders such as `.git` and `node_modules` are left out of the tree.
+
+### Editing Markdown
+
+Open a Markdown file and click **Edit** in the header. The reader switches to Raw and shows a plain-text editor. Save with the **Save** button or `Ctrl`+`S`, and use **Cancel** or `Esc` to discard changes; unsaved changes also prompt before you leave the page. Only `.md` and `.markdown` files are accepted by the save endpoint. While you are editing, automatic reload is paused so a change elsewhere cannot overwrite your text.
 
 ### File list
 
@@ -82,7 +98,7 @@ Folder sizes are counted when you open the list, a couple of folders at a time, 
 
 | Type | Behaviour |
 | --- | --- |
-| Markdown (`.md`) | Rendered, with a contents box and highlighted code blocks |
+| Markdown (`.md`, `.markdown`) | Rendered, with a contents box and highlighted code blocks; editable in Raw view |
 | JSON (`.json`, `.map`, `.geojson`, `.webmanifest`) | Pretty-printed and highlighted |
 | JavaScript (`.js`, `.mjs`, `.cjs`, `.jsx`) | Highlighted, formatted first if minified |
 | Other code (TypeScript, Python, shell, CSS, YAML, Go, Rust, SQL and more) | Highlighted |
@@ -101,6 +117,7 @@ The browser has to hold a whole file as text, so large files are handled in step
 | Limit | Default | What happens above it |
 | --- | --- | --- |
 | Render | 10 MiB | A notice with a **Render anyway** link (it may be slow) and a link to the raw file |
+| Save (Markdown) | 20 MiB | The save request is rejected |
 | Format (minified JS, JSON) | 8 MiB | The file is shown as-is, not reformatted |
 | Highlight | 3 MiB, measured after formatting | The text is shown without colours and a **Highlight anyway** button appears |
 
@@ -113,6 +130,8 @@ Highlighting is also skipped for files that contain lines longer than 20,000 cha
 - The server never parses or highlights files. It sends the raw file and the browser renders it. Formatting and highlighting of code run in a Web Worker so they never freeze the page.
 - Long code is split into fixed-size blocks. The browser only lays out the blocks near the viewport, so changing word wrap or zoom does not reflow the whole file.
 - Folder sizes are computed on request by a plain directory scan, cached briefly, and limited in time and entry count.
+- The file explorer fetches one folder at a time from `/__tree`. Only expanded folders are loaded, and which folders are open is remembered for the tab.
+- Markdown saves go to `/__save`, which checks the path, accepts only Markdown extensions, and replaces the file atomically so a failed write cannot leave it half-written.
 - The browser loads these libraries from [jsDelivr](https://www.jsdelivr.com/) at pinned versions, only when a file needs them, and caches them afterwards:
   - [marked](https://github.com/markedjs/marked) renders Markdown.
   - [DOMPurify](https://github.com/cure53/DOMPurify) sanitizes the rendered Markdown.
@@ -120,12 +139,13 @@ Highlighting is also skipped for files that contain lines longer than 20,000 cha
   - [js-beautify](https://github.com/beautifier/js-beautify) formats minified JavaScript.
 
   Python has no equivalents in its standard library, and doing this in the browser keeps the server's CPU and memory use close to zero. Without internet access you still get the file list, plain text, images and HTML pages, and everything else falls back to plain text.
-- Zoom, word wrap, sort order and scroll position are stored in the browser's `sessionStorage`, which is private to each tab.
+- Zoom, word wrap, explorer state, open folders, sort order and scroll position are stored in the browser's `sessionStorage`, which is private to each tab.
 
 ## Security notes
 
 - The server listens on `127.0.0.1` only. Other devices cannot connect.
-- Every path is resolved to a real path and must stay inside the folder you serve. Symlinks that point outside it are hidden and blocked.
+- Every path is resolved to a real path and must stay inside the folder you serve. Symlinks that point outside it are hidden and blocked. The same check applies to folder listings and saves.
+- Only Markdown files can be saved, and the save endpoint requires a custom request header. A cross-site page cannot send that header without a CORS preflight, which the server does not allow.
 - Rendered Markdown is sanitized before it is displayed.
 
 ## Limitations
